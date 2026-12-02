@@ -171,7 +171,7 @@ public class BallLoadingDC implements Subsystem {
         ensureInitialized();
         periodicCalls++;
         telemetry.addData("<===== Ball Loading DC Subsystem =====>", "");
-        telemetry.addData("Ball Loading periodic calls", periodicCalls);
+        //telemetry.addData("Ball Loading periodic calls", periodicCalls);
         // The updateLoading function will be called after some wait.
 //        if (periodicCalls>100) {
             updateLoading();
