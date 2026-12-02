@@ -29,6 +29,7 @@ import dev.nextftc.core.commands.delays.WaitUntil;
 import dev.nextftc.core.commands.groups.SequentialGroup;
 import dev.nextftc.core.commands.utility.InstantCommand;
 import dev.nextftc.ftc.NextFTCOpMode;
+import dev.nextftc.ftc.components.BulkReadComponent;
 import dev.nextftc.hardware.impl.Direction;
 import dev.nextftc.hardware.impl.IMUEx;
 
@@ -70,7 +71,7 @@ public class VV17181Auto extends NextFTCOpMode {
     // Limelight uses the same IMU mounting configuration as RobotCentricTeleOp.
     private final IMUEx imu = new IMUEx("imu", Direction.DOWN, Direction.FORWARD).zeroed();
     private Limelight3ASubsystem limelight3ASubsystem;
-    // Displays the alliance color, with the existing Limelight green override.
+    // Displays the alliance color, with the existing Limelight yellow override.
     private Light light;
     private final PoseFactory poseFactory = PoseFactory.degrees();
 
@@ -136,7 +137,9 @@ public class VV17181Auto extends NextFTCOpMode {
                 // Run camera processing and add its telemetry during INIT and autonomous.
                 new SubsystemComponent(limelight3ASubsystem),
                 // Update the light after Limelight has processed the latest camera result.
-                new SubsystemComponent(light)
+                new SubsystemComponent(light)//,
+                // Enable manual Hub bulk caching and clear it once per loop.
+                //BulkReadComponent.INSTANCE
         );
 
         follower = Constants.create(hardwareMap);
