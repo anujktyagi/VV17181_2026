@@ -33,6 +33,7 @@ import org.firstinspires.ftc.teamcode.subsystems.UpDownSystem;
 // These come from the NextFTC library
 import dev.nextftc.core.commands.Command;
 import dev.nextftc.core.commands.delays.Delay;
+import dev.nextftc.core.commands.delays.WaitUntil;
 import dev.nextftc.core.commands.groups.SequentialGroup;
 import dev.nextftc.core.commands.utility.InstantCommand;
 import dev.nextftc.core.components.BindingsComponent;
@@ -76,6 +77,12 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
     private Pose turnTarget;
     private long turnStartedNanos;
     private static final double TURN_TIMEOUT_SECONDS = 3.0;
+    private static final double BUMPER_TURN_CONST = 0.30;
+    // Limelight aiming is enabled from code, independently of the B button.
+    private boolean aiming = false;
+    // Records success of the last attempt, not whether alignment is still maintained.
+    private boolean aimSucceeded = false;
+    private long aimingStartedNanos;
 
     // Remember joystick motor directions before switching to Pedro's directions.
     // A later method will use these values to restore joystick driving.
@@ -214,6 +221,11 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
     @Override
     public void onStartButtonPressed() {
 
+        // Begin with normal manual turning; startAiming() can enable alignment later.
+        aiming = false;
+        // No successful aiming attempt has occurred in this run yet.
+        aimSucceeded = false;
+
         // This tells the robot how to drive using mecanum wheels (which move in all directions)
         driverControlled = new MecanumDriverControlled(
                 frontLeftMotor,
@@ -221,8 +233,78 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
                 backLeftMotor,
                 backRightMotor,
                 Gamepads.gamepad1().leftStickY(),  // forward/backward
-                () -> -(double) gamepad1.left_stick_x,  // Invert strafe so left stick left moves left.
-                () -> -(double) gamepad1.right_stick_x  // Invert turn so right stick left turns left.
+                () -> {
+                    // Any nonzero left-stick X input overrides both triggers; no extra deadband.
+                    if (gamepad1.left_stick_x != 0.0) {
+                        return -(double) gamepad1.left_stick_x;
+                    }
+
+                    // With the stick centered, ignore opposing trigger inputs.
+                    if (gamepad1.left_trigger > 0.0 && gamepad1.right_trigger > 0.0) {
+                        return 0.0;
+                    }
+
+                    // Trigger pressure sets strafe input: positive left, negative right.
+                    if (gamepad1.left_trigger > 0.0) {
+                        return (double) gamepad1.left_trigger;
+                    }
+                    if (gamepad1.right_trigger > 0.0) {
+                        return -(double) gamepad1.right_trigger;
+                    }
+
+                    // With both triggers released, preserve inverted left-stick strafing.
+                    return -(double) gamepad1.left_stick_x;
+                },
+                () -> {
+                    double stickTurn = -(double) gamepad1.right_stick_x;
+
+                    // Deliberate right-stick input overrides aiming and bumpers.
+                    if (Math.abs(stickTurn) > 0.15) {
+                        aiming = false;
+                        return stickTurn;
+                    }
+
+                    if (aiming) {
+                        // The getter returns NaN for unavailable, stale, or wrong-pipeline data.
+                        double angle = limelight3ASubsystem.getTagOffsetDegrees();
+                        boolean timedOut = (System.nanoTime() - aimingStartedNanos) / 1e9
+                                >= TURN_TIMEOUT_SECONDS;
+
+                        // Detection loss stops aiming without reporting success.
+                        if (!Double.isFinite(angle)) {
+                            aimSucceeded = false;
+                            aiming = false;
+                            return 0.0;
+                        }
+
+                        // A usable detection within +/-2.5 degrees confirms successful alignment.
+                        if (Math.abs(angle) <= 2.5) {
+                            aimSucceeded = true;
+                            aiming = false;
+                            return 0.0;
+                        }
+
+                        // Timeout stops an unsuccessful attempt.
+                        if (timedOut) {
+                            aimSucceeded = false;
+                            aiming = false;
+                            return 0.0;
+                        }
+
+                        // Positive tag angle is right; slow near center and cap input at 25%.
+                        return Math.max(-0.25, Math.min(0.25, -angle * 0.02));
+                    } else {
+                        // Ignore conflicting bumper inputs during manual driving.
+                        if (gamepad1.left_bumper && gamepad1.right_bumper) return 0.0;
+
+                        // Bumpers turn while held, regardless of tag visibility.
+                        if (gamepad1.left_bumper) return BUMPER_TURN_CONST;
+                        if (gamepad1.right_bumper) return -BUMPER_TURN_CONST;
+
+                        // Preserve normal right-stick input when no bumper is held.
+                        return stickTurn;
+                    }
+                }
                 //Gamepads.gamepad1().rightStickY(),  // forward/backward
                 //Gamepads.gamepad1().rightStickX(),  // strafe left/right
                 //Gamepads.gamepad1().leftStickX()  // turn left/right
@@ -277,6 +359,31 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
 
         // Intake System Controls on Gamepad 2 as before
         //Gamepads.gamepad2().b().whenBecomesTrue(intakeSystem.reverse);
+        Gamepads.gamepad1().b().whenBecomesTrue(
+                // Group the steps so aiming finishes before the shooting decision.
+                new SequentialGroup(
+                        // Reset the result and begin Limelight alignment.
+                        new InstantCommand(this::startAiming)//,
+
+                        // Wait for alignment, detection loss, timeout, or driver cancellation.
+/*                        new WaitUntil(() -> !aiming),
+
+                        // Schedule the existing shooting toggles only after confirmed alignment.
+                        new InstantCommand(() -> {
+                            if (aimSucceeded) {
+                                new SequentialGroup(
+                                        shootingSystem.startShooting,
+                                        //new Delay(4.0), //For shooting motor to get to the right speed
+                                        ballLoadingDC.startLoading,
+                                        new Delay(4.0),
+                                        shootingSystem.stopShooting,
+                                        ballLoadingDC.stopLoading
+                                ).schedule();
+                            }
+                        })*/
+            )
+        );
+
         Gamepads.gamepad2().a().whenBecomesTrue(intakeSystem.startStop);
 
 /*
@@ -457,6 +564,16 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
         // Set the path, then let onUpdate() run the follower each loop.
         follower.follow(path);
         automaticMovement = true;
+    }
+
+    /** Enables Limelight aiming from code; no gamepad button is assigned to this method. */
+    private void startAiming() {
+        // Do not overlap aiming with follower control or restart an active aiming timeout.
+        if (automaticMovement || aiming) return;
+        // Clear the previous result before beginning a new attempt.
+        aimSucceeded = false;
+        aimingStartedNanos = System.nanoTime();
+        aiming = true;
     }
 
     /**
