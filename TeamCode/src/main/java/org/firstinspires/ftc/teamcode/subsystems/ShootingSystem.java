@@ -103,6 +103,9 @@ public class ShootingSystem implements Subsystem {
 
     public Command startShooting = new InstantCommand(this::start).requires(this);
 
+    // Explicitly stop the shooter without toggling or changing its target velocity.
+    public Command stopShooting = new InstantCommand(this::stop).requires(this);
+
     public Command startStop = new InstantCommand(() -> {
         if (running) stop();
         else start();
