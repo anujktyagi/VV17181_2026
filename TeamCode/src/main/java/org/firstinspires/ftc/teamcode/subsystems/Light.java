@@ -30,9 +30,9 @@ public class Light implements Subsystem {
     // These specific values correspond to persistent, solid colors.
     public static final double OFF_POSITION = 0.1; // Initially it was .6
     public static final double SOLID_RED_POSITION = 0.28;
+    public static final double SOLID_YELLOW_POSITION = 0.388;
+    public static final double SOLID_BLUE_POSITION = 0.61;
     public static final double SOLID_GREEN_POSITION = 0.5;
-    public static final double SOLID_BLUE_POSITION = 0.65;
-    public static final double SOLID_PURPLE_POSITION = 0.70;
 
     // Renamed from 'brightness' to 'targetPosition' to reflect the hardware
     private double targetPosition = OFF_POSITION; // Default to OFF or safe state
@@ -46,9 +46,16 @@ public class Light implements Subsystem {
         // Default to the selected alliance color.
         double currentPosition = targetPosition;
 
-        // Temporarily show green when the shooting-position condition is met.
+        // For an identified tag, show green within +/-2.5 degrees using a usable angle;
+        // otherwise show yellow, including when the angle is unavailable.
         if (Limelight3ASubsystem.getInstance().getIdentifiedShootingPosition() != '0') {
-            currentPosition = SOLID_GREEN_POSITION;
+            double angle = Limelight3ASubsystem.getInstance().getTagOffsetDegrees();
+            if(Double.isFinite(angle) && Math.abs(angle) <= 2.5) {
+              currentPosition = SOLID_GREEN_POSITION;
+            }
+            else{
+              currentPosition = SOLID_YELLOW_POSITION;
+            }
         }
 
         // Send only the final color so each loop commands one position.
@@ -66,7 +73,7 @@ public class Light implements Subsystem {
     /**
      * Creates a command that selects an absolute color/pattern position.
      * Repeating the same selection keeps the same target instead of adding to it.
-     * periodic() applies the target, with the existing green override taking priority.
+     * periodic() applies the target unless an identified tag triggers the green/yellow override.
      */
     public Command setColor(double position) {
         return new InstantCommand(() -> selectColor(position)).requires(this);
