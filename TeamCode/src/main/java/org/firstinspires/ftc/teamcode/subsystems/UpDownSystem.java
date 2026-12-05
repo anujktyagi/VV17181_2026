@@ -29,14 +29,19 @@ public class UpDownSystem implements Subsystem {
     private boolean initialized = false;
 
     // RUN_TO_POSITION uses positive power for both directions; the target chooses direction.
-    private static final double MOVE_POWER = 0.75;
-    private static final double TRAVEL_FRACTION = 0.35;
+    // Request full motor power while travelling to either encoder target.
+    private static final double MOVE_POWER = 0.9;
+    private static final double TRAVEL_FRACTION = 0.40;
+    // Maximum powered travel time; tune to allow a normal full move on the robot.
+    private static final double MOVE_TIMEOUT_SECONDS = 2.0;
     // Decreasing encoder counts raise the mechanism; increasing counts lower it.
     private static final int UP_DIRECTION = -1;
     private int lowerPosition;
     private int upperPosition;
-    // True only while travelling to a target; reaching it removes motor power.
+    // True only while travelling; arrival or timeout removes motor power.
     private boolean movingToTarget = false;
+    // Each target request records its own start time, including direction changes.
+    private long moveStartedNanos;
 
     // Moves to the fixed lower target; repeated calls do not add more travel.
     public Command moveDown = new InstantCommand(() -> {
@@ -50,16 +55,18 @@ public class UpDownSystem implements Subsystem {
         moveToPosition(upperPosition);
     }).requires(this);
 
-    /** Starts position control; periodic() removes power when the target is reached. */
+    /** Starts position control with a fresh timeout; periodic() handles stopping. */
     private void moveToPosition(int targetTicks) {
         DcMotorEx hardware = motor.getMotor();
         hardware.setTargetPosition(targetTicks);
         hardware.setMode(DcMotor.RunMode.RUN_TO_POSITION);
         hardware.setPower(MOVE_POWER);
+        // Replacing a target gives the new move its own full timeout.
+        moveStartedNanos = System.nanoTime();
         movingToTarget = true;
     }
 
-    /** Reports an active move until periodic() detects arrival or stop() cancels it. */
+    /** Reports an active move until arrival, timeout, or an explicit stop. */
     public boolean isMoving() {
         return movingToTarget;
     }
@@ -134,9 +141,14 @@ public class UpDownSystem implements Subsystem {
         // Initialize once before reading hardware, including when registration happens in onInit().
         ensureInitialized();
         DcMotorEx hardware = motor.getMotor();
-        // Finish this move once the SDK reports arrival; do not keep correcting afterward.
-        if (movingToTarget && !hardware.isBusy()) {
-            stop();
+        if (movingToTarget) {
+            // Release power even if the rod or another obstruction prevents reaching the target.
+            boolean timedOut = (System.nanoTime() - moveStartedNanos) / 1e9
+                    >= MOVE_TIMEOUT_SECONDS;
+            if (!hardware.isBusy() || timedOut) {
+                // stop() also returns to RUN_USING_ENCODER and clears the moving flag.
+                stop();
+            }
         }
         double power = hardware.getPower();
         int currentPosition = hardware.getCurrentPosition();

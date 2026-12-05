@@ -67,7 +67,7 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
     private Light light;
     // Encoder-controlled mechanism operated by gamepad 1 after START.
     private UpDownSystem upDownSystem;
-    // A neutral D-pad after START or movement is required before accepting a new press.
+    // Both D-pad buttons must be released after START and between accepted presses.
     private boolean upDownButtonsReady = false;
     private PinpointLocalizer localizer;
     private Follower follower;
@@ -426,20 +426,14 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
     }
 
     /**
-     * Accepts one Up or Down press only when idle and after both buttons were released.
-     * Conflicting presses and presses during travel are discarded, never queued.
+     * Accepts one Up or Down press after both buttons were released.
+     * A fresh press can replace an active move; conflicting presses are ignored.
      */
     private void handleUpDownButtons() {
         boolean upPressed = gamepad1.dpad_up;
         boolean downPressed = gamepad1.dpad_down;
 
-        // Do not reverse an active move; require another release after it finishes.
-        if (upDownSystem.isMoving()) {
-            upDownButtonsReady = false;
-            return;
-        }
-
-        // Only a neutral D-pad while idle arms the next fresh press.
+        // A neutral D-pad arms the next fresh press, including during movement.
         if (!upPressed && !downPressed) {
             upDownButtonsReady = true;
             return;
@@ -451,7 +445,7 @@ public class RobotCentricTeleOp extends NextFTCOpMode {
             return;
         }
 
-        // Holding a button or pressing during the lockout cannot start another move.
+        // Holding a button cannot repeat a move; release both before a new press.
         if (!upDownButtonsReady) return;
         upDownButtonsReady = false;
 
