@@ -5,6 +5,7 @@ import static com.pedropathing.ivy.Scheduler.schedule;
 import static com.pedropathing.ivy.commands.Commands.instant;
 import static com.pedropathing.ivy.commands.Commands.waitMs;
 import static com.pedropathing.ivy.groups.Groups.race;
+import static com.pedropathing.ivy.groups.Groups.parallel;
 import static com.pedropathing.ivy.groups.Groups.sequential;
 import static com.pedropathing.ivy.pedro.PedroCommands.follow;
 
@@ -15,6 +16,7 @@ import com.pedropathing.ivy.Scheduler;
 import com.pedropathing.math.Pose;
 import com.pedropathing.paths.Path;
 import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
+import com.qualcomm.robotcore.util.ElapsedTime;
 
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 import org.firstinspires.ftc.teamcode.subsystems.BallLoadingDC;
@@ -22,6 +24,7 @@ import org.firstinspires.ftc.teamcode.subsystems.Intake;
 import org.firstinspires.ftc.teamcode.subsystems.Light;
 import org.firstinspires.ftc.teamcode.subsystems.Limelight3ASubsystem;
 import org.firstinspires.ftc.teamcode.subsystems.ShootingSystem;
+import org.firstinspires.ftc.teamcode.subsystems.UpDownSystem;
 
 import dev.nextftc.core.components.SubsystemComponent;
 import dev.nextftc.core.commands.delays.Delay;
@@ -62,12 +65,21 @@ public class VV17181Auto extends NextFTCOpMode {
     private static double START_DELAY_SECONDS = 0.0;
     private static double SHOOTING_RUN_SECONDS = 5.0;
     private static double PICKUP_TIMEOUT_SECONDS = 5.0;
+    // Countdown covers all autonomous activity, including the initial route delay.
+    private static final double AUTO_DURATION_SECONDS = 30.0;
+    private final ElapsedTime autoTimer = new ElapsedTime();
+    // Updated each active loop and clamped at zero after the autonomous period expires.
+    private double timeLeftSeconds = AUTO_DURATION_SECONDS;
 
     private Follower follower;
     private boolean pickupComplete;
+    // Result of the latest shooting attempt; does not confirm physical ball passage.
+    private boolean shootingCompleted = false;
     private ShootingSystem shootingSystem;
     private BallLoadingDC ballLoadingDC;
     private Intake intakeSystem;
+    // Encoder-controlled mechanism, available for later autonomous movement commands.
+    private UpDownSystem upDownSystem;
     // Limelight uses the same IMU mounting configuration as RobotCentricTeleOp.
     private final IMUEx imu = new IMUEx("imu", Direction.DOWN, Direction.FORWARD).zeroed();
     private Limelight3ASubsystem limelight3ASubsystem;
@@ -106,11 +118,11 @@ public class VV17181Auto extends NextFTCOpMode {
             case ROUTE_SHORT:
                 // Copy the straight route for now; tune these poses independently later.
                 startPose = poseFactory.of(0, 0, 0);
-                ballPose = poseFactory.of(0, 0, 0);
-                ballPickPose = poseFactory.of(0, 0, 0);
-                parkAlignPose = poseFactory.of(-7, 0, 0);
+                ballPose = poseFactory.of(-12, 9, 0);
+                ballPickPose = poseFactory.of(-2, 9, 0);
+                parkAlignPose = poseFactory.of(-9, 9, 0);
                 parkPose = poseFactory.of(0, 30, 270);
-                START_DELAY_SECONDS = 20.0;
+                START_DELAY_SECONDS = 25.0;
                 break;
         }
     }
@@ -124,6 +136,9 @@ public class VV17181Auto extends NextFTCOpMode {
         shootingSystem = ShootingSystem.getInstance(telemetry);
         ballLoadingDC = BallLoadingDC.getInstance(telemetry);
         intakeSystem = Intake.getInstance(telemetry);
+        // Record the upper reference during INIT; start with the mechanism physically raised.
+        upDownSystem = UpDownSystem.getInstance(telemetry);
+        upDownSystem.initialize();
         // Connect the camera to this OpMode's hardware, telemetry, and IMU during INIT.
         limelight3ASubsystem = Limelight3ASubsystem.getInstance(hardwareMap, telemetry, imu);
         // Use this run's telemetry and reset the light to the default alliance color.
@@ -134,6 +149,8 @@ public class VV17181Auto extends NextFTCOpMode {
                 new SubsystemComponent(shootingSystem),
                 new SubsystemComponent(ballLoadingDC),
                 new SubsystemComponent(intakeSystem),
+                // Run arrival/timeout handling and mechanism telemetry each loop.
+                new SubsystemComponent(upDownSystem),
                 // Run camera processing and add its telemetry during INIT and autonomous.
                 new SubsystemComponent(limelight3ASubsystem),
                 // Update the light after Limelight has processed the latest camera result.
@@ -183,40 +200,77 @@ public class VV17181Auto extends NextFTCOpMode {
 
     @Override
     public void onStartButtonPressed() {
+        // Start the countdown at START; time spent waiting in INIT is excluded.
+        autoTimer.reset();
+        timeLeftSeconds = AUTO_DURATION_SECONDS;
+
         // Apply the driver's final INIT selection before creating autonomous paths.
         applySelectedRoute();
         // Set localization to the selected route's starting coordinates.
         follower.setPose(startPose);
 
         pickupComplete = false;
+        // A single timer and condition avoid NextFTC 1.0.0's parallel-group iteration bug.
+        ElapsedTime startWaitTimer = new ElapsedTime();
         new SequentialGroup(
-                new Delay(START_DELAY_SECONDS), // Only the third route has a start delay.
-                shootBallsIfPositionIdentified(SHOOTING_RUN_SECONDS),
-                // Skip pickup, its completion wait, and the second shot together on the third route.
+                // Start timing when the sequence actually begins.
+                new InstantCommand(startWaitTimer::reset),
+                // Continue on detection or when the route's start delay expires, whichever is first.
+                new WaitUntil(() -> startWaitTimer.seconds() >= START_DELAY_SECONDS
+                        || limelight3ASubsystem.getIdentifiedShootingPosition() != '0'),
+                shootBallsIfPositionIdentified(SHOOTING_RUN_SECONDS, 9.0),
+                // The short route picks from the flower only after the first shot completes.
                 selectedRoute == AutoRoute.ROUTE_SHORT
-                        ? new InstantCommand(() -> {})
+                        ? new SequentialGroup(
+                                new InstantCommand(() -> {
+                                    // Start flower pickup only after shooting and with more than 12 seconds left.
+                                    if (shootingCompleted && timeLeftSeconds > 12.0) {
+                                        schedule(autoRoutinePickBallsFromFlower());
+                                    } else {
+                                        // Treat skipped pickup as finished so the next wait cannot block forever.
+                                        pickupComplete = true;
+                                    }
+                                }),
+                                // Continue if pickup was skipped; otherwise wait for pickup and return.
+                                new WaitUntil(() -> !shootingCompleted || pickupComplete),
+                                // Check Limelight again and finish this shooting step before parking.
+                                shootBallsIfPositionIdentified(SHOOTING_RUN_SECONDS, 9.0)
+                        )
                         : new SequentialGroup(
                                 new InstantCommand(() -> schedule(autoRoutinePickBalls())),
                                 new WaitUntil(() -> pickupComplete),
                                 // Run the second shooting only if the hive is up, limelight can detect the AprilTag.
-                                shootBallsIfPositionIdentified(SHOOTING_RUN_SECONDS)
+                                shootBallsIfPositionIdentified(SHOOTING_RUN_SECONDS, 9.0)
                         ),
-                new InstantCommand(() -> schedule(sequential(
-                        follow(follower, goToParkAlign()),
-                        follow(follower, park())
-                )))
+                new InstantCommand(() -> {
+                    schedule(sequential(
+                            follow(follower, goToParkAlign()),
+                            // On the short route, request Up after reaching parkAlignPose.
+                            instant(() -> {
+                                if (selectedRoute == AutoRoute.ROUTE_SHORT) {
+                                    upDownSystem.moveUp.schedule();
+                                }
+                            }).requiring(upDownSystem),
+                            follow(follower, park())
+                    ));
+                })
         ).schedule();
     }
 
     @Override
     public void onUpdate() {
+        // Remaining time is measured from START, not from an individual command.
+        timeLeftSeconds = Math.max(0.0, AUTO_DURATION_SECONDS - autoTimer.seconds());
         follower.update();
         Scheduler.execute();
         // add your other methods needed in the loop here
-        telemetry.addData("X", follower.pose().x());
-        telemetry.addData("Y", follower.pose().y());
-        telemetry.addData("Heading", Math.toDegrees(follower.pose().heading()));
+        // Show position and heading together in one telemetry entry.
+        telemetry.addData("Robot Pose", "X: %.2f | Y: %.2f | Heading: %.2f deg", follower.pose().x(), follower.pose().y(), Math.toDegrees(follower.pose().heading()));
         telemetry.addData("Follower Mode", follower.mode());
+        // True only after the latest timed shooting sequence finishes normally.
+        telemetry.addData("Shooting completed", shootingCompleted);
+        // Display seconds remaining with two decimal places.
+        telemetry.addData("Auto time left", "%.2f seconds", timeLeftSeconds);
         telemetry.update();
     }
 
@@ -224,9 +278,11 @@ public class VV17181Auto extends NextFTCOpMode {
         return race(
                 sequential(
                         instant(intakeSystem::startIntaking).requiring(intakeSystem),
-                        follow(follower, goToBalls()),
+                        follow(follower, goToBalls(startPose)),
                         follow(follower, goToBallPick()),
-                        follow(follower, returnToStart())
+                        // Keep intake running for 1.5 seconds to collect balls bouncing off the wall.
+                        waitMs(1500),
+                        follow(follower, returnToStart(ballPickPose))
                 ),
                 waitMs(PICKUP_TIMEOUT_SECONDS * 1000)
         ).then(
@@ -234,6 +290,62 @@ public class VV17181Auto extends NextFTCOpMode {
                     intakeSystem.stop();
                     pickupComplete = true;
                 })
+        );
+    }
+
+    /**
+     * Runs two flower pickup passes with different starting poses, then returns to start.
+     * Selected by ROUTE_SHORT; the overall pickup timeout still covers both passes and return.
+     */
+    private Command autoRoutinePickBallsFromFlower() {
+        return race(
+                sequential(
+                        instant(intakeSystem::startIntaking).requiring(intakeSystem),
+                        // The first pass begins at the autonomous starting position.
+                        flowerPickupPass(startPose, true)
+                        // The first pass ends at ballPickPose, where the second pass begins.
+                        //flowerPickupPass(ballPickPose, false),
+                        // Return to start and request raising together; motor completion is handled separately.
+                        //instant(() -> upDownSystem.moveUp.schedule()).requiring(upDownSystem),
+                        //follow(follower, returnToStart(ballPickPose))
+                ),
+                waitMs(PICKUP_TIMEOUT_SECONDS * 1000)
+        ).then(
+                sequential(
+                        follow(follower, goToBalls(ballPickPose)),
+                        // Stop collecting before beginning the return path.
+                        waitMs(1000), // Give it a second for lever to get up position
+                        instant(() -> upDownSystem.moveUp.schedule()).requiring(upDownSystem),
+                        waitMs(1000), // Give it a second for lever to get up position
+                        instant(intakeSystem::stop),
+                        follow(follower, returnToStart(ballPose)),
+                        // Release the main sequence for parking only after the return finishes.
+                        instant(() -> pickupComplete = true)
+                )
+        );
+    }
+
+    /**
+     * Runs one flower pickup pass from the supplied pose; intake is started by the caller.
+     * Set lowerMechanism to false to skip both the half-second wait and the Down request.
+     */
+    private Command flowerPickupPass(Pose fromPose, boolean lowerMechanism) {
+        return sequential(
+                // Start driving immediately; optionally lower in parallel after half a second.
+                //parallel(
+                        follow(follower, goToBalls(fromPose)),
+                        lowerMechanism
+                                ? sequential(
+                                        instant(() -> upDownSystem.moveDown.schedule()).requiring(upDownSystem),
+                                        waitMs(1000)
+                                )
+                                // A no-op completes immediately when lowering is disabled.
+                                : instant(() -> {})
+                //)
+                ,
+                follow(follower, goToBallPick()),
+                // Keep intake running for 2 seconds to collect balls before the next pass or return path.
+                waitMs(3000)
         );
     }
 
@@ -262,16 +374,21 @@ public class VV17181Auto extends NextFTCOpMode {
      * Checks Limelight when this step starts, rather than when the sequence is built.
      * Avoids the constructor bug in NextFTC 1.0.0's IfElseCommand.
      * The shooting command runs inside this step so parking waits for it to finish.
+     * Checks minimumTimeLeftSeconds when the command starts; insufficient time skips shooting.
      */
-    private dev.nextftc.core.commands.Command shootBallsIfPositionIdentified(double runSeconds) {
+    private dev.nextftc.core.commands.Command shootBallsIfPositionIdentified(
+            double runSeconds, double minimumTimeLeftSeconds) {
         dev.nextftc.core.commands.Command shooting = shootBallsCommand(runSeconds);
         return new dev.nextftc.core.commands.Command() {
             private boolean shouldShoot = false;
 
             @Override
             public void start() {
-                // Decide once on entry; no identified position means skip this shot.
-                shouldShoot = limelight3ASubsystem.getIdentifiedShootingPosition() != '0';
+                // Clear the previous result, including when this attempt will be skipped.
+                shootingCompleted = false;
+                // Decide once on entry: require enough remaining time and an identified position.
+                shouldShoot = timeLeftSeconds >= minimumTimeLeftSeconds
+                        && limelight3ASubsystem.getIdentifiedShootingPosition() != '0';
                 if (shouldShoot) shooting.start();
             }
 
@@ -289,6 +406,8 @@ public class VV17181Auto extends NextFTCOpMode {
 
             @Override
             public void stop(boolean interrupted) {
+                // Check before stop(): NextFTC resets a sequence's children when stopped.
+                shootingCompleted = shouldShoot && !interrupted && shooting.isDone();
                 // Forward completion or cancellation only if shooting actually started.
                 if (shouldShoot) shooting.stop(interrupted);
                 if (shouldShoot && interrupted) stopSubsystems();
@@ -307,18 +426,22 @@ public class VV17181Auto extends NextFTCOpMode {
         if (shootingSystem != null) shootingSystem.stop();
         if (ballLoadingDC != null) ballLoadingDC.stop();
         if (intakeSystem != null) intakeSystem.stop();
+        // Remove mechanism power when autonomous ends, including an unfinished move.
+        if (upDownSystem != null) upDownSystem.stop();
     }
 
-    private Path goToBalls() {
-        return line(startPose, ballPose).linear(startPose, ballPose);
+    /** Builds a path from the supplied starting pose to ballPose without resetting localization. */
+    private Path goToBalls(Pose fromPose) {
+        return line(fromPose, ballPose).linear(fromPose, ballPose);
     }
 
     private Path goToBallPick() {
         return line(ballPose, ballPickPose).linear(ballPose, ballPickPose);
     }
 
-    private Path returnToStart() {
-        return line(ballPickPose, startPose).linear(ballPickPose, startPose);
+    /** Builds a return path from the supplied position to the autonomous starting pose. */
+    private Path returnToStart(Pose fromPose) {
+        return line(fromPose, startPose).linear(fromPose, startPose);
     }
 
     private Path goToParkAlign() {
